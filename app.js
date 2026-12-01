@@ -162,6 +162,26 @@
           S.files[name] = { id: r.id, mt: r.modifiedTime };
         }
       } catch (e) { if (e.status === 404 && !retry) { await this.list(); return this.write(name, obj, true); } throw e; }
+    },
+    // Nahrání binárního souboru (nahrávka hovoru) do složky MiniUkoly; větší soubory po částech (resumable)
+    async upload(name, blob, mime) {
+      const fid = await this.folder();
+      const meta = JSON.stringify({ name, parents: [fid], mimeType: mime });
+      if (blob.size > 4.5 * 1024 * 1024) {
+        const init = await gfetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,modifiedTime',
+          { method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': mime, 'X-Upload-Content-Length': String(blob.size) }, body: meta });
+        const loc = init.headers.get('Location');
+        if (loc) {
+          const r = await fetch(loc, { method: 'PUT', headers: { 'Content-Type': mime }, body: blob });
+          if (!r.ok) throw new Error('Nahrávku se nepodařilo nahrát (' + r.status + ')');
+          const j = await r.json(); S.files[name] = { id: j.id, mt: j.modifiedTime }; return;
+        }
+      }
+      const b = 'mu' + Date.now();
+      const body = new Blob([`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${b}\r\nContent-Type: ${mime}\r\n\r\n`, blob, `\r\n--${b}--`]);
+      const r = await (await gfetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime',
+        { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body })).json();
+      S.files[name] = { id: r.id, mt: r.modifiedTime };
     }
   };
   // Ukázkový režim (?demo) – data jen v prohlížeči, pro vyzkoušení bez přihlášení
@@ -170,7 +190,8 @@
     put(st) { localStorage.setItem('miniukoly.demo.files', JSON.stringify(st)); },
     async list() { const st = this.store(); this.put(st); const files = {}; for (const k of Object.keys(st)) files[k] = { id: k, mt: st[k].mt }; S.files = files; return files; },
     async read(name) { const st = this.store(); return st[name] ? JSON.parse(JSON.stringify(st[name].data)) : null; },
-    async write(name, obj) { const st = this.store(); st[name] = { mt: new Date().toISOString(), data: JSON.parse(JSON.stringify(obj)) }; this.put(st); S.files[name] = { id: name, mt: st[name].mt }; }
+    async write(name, obj) { const st = this.store(); st[name] = { mt: new Date().toISOString(), data: JSON.parse(JSON.stringify(obj)) }; this.put(st); S.files[name] = { id: name, mt: st[name].mt }; },
+    async upload(name, blob) { const st = this.store(); st[name] = { mt: new Date().toISOString(), data: { size: blob.size } }; this.put(st); S.files[name] = { id: name, mt: st[name].mt }; }
   };
   const Drive = DEMO ? DemoDrive : RealDrive;
 
@@ -228,6 +249,13 @@
       const mt = n + '|' + S.files[n].mt;
       if (S[key + 'Mt'] !== mt) { try { S[key] = await Drive.read(n); S[key + 'Mt'] = mt; } catch (e) { } }
     }
+    // nahrávky hovorů a jejich přepisy (přepisuje počítač)
+    const rc = {};
+    for (const n of Object.keys(S.files).filter(n => /^nahravka-.+\.json$/.test(n))) {
+      const f = S.files[n], c = (S.recCache || {})[n];
+      if (c && c.mt === f.mt) rc[n] = c; else { try { rc[n] = { mt: f.mt, data: await Drive.read(n) }; } catch (e) { } }
+    }
+    S.recCache = rc;
     // návrhy od Clauda
     S.sugState = Object.assign({}, (await Drive.read('navrhy-stav.json')) || {}, pendingDecisions);
     const limit = Date.now() - 14 * 864e5, cache = {};
@@ -544,7 +572,81 @@
           return `<div class="doneitem" style="display:flex;gap:8px"><span style="color:var(--green)">✓</span><div style="flex:1"><div style="color:#4B5563">${esc(x.Text)}</div>
             ${x.Note ? `<div class="note">${esc(x.Note)}</div>` : ''}<div class="small">${dd ? 'Probráno ' + formatDay(dd) : 'Probráno'}${x.TaskId ? ` · <span class="chip amber">${t && t.Done ? 'úkol hotový' : t ? 'úkol' : 'úkol (smazaný)'}</span>` : ''}</div></div>
             <button class="iconbtn" data-act="reopen" data-p="${esc(p.Id)}" data-id="${esc(x.Id)}" aria-label="Vrátit">${ico('undo')}</button></div>`;
-        }).join('') : ''}` : ''}`;
+        }).join('') : ''}` : ''}
+      ${viewRecordings(p)}`;
+  }
+
+  // ---------- nahrávky hovorů (přepisuje počítač) ----------
+  const recsFor = pid => Object.values(S.recCache || {}).map(x => x && x.data).filter(d => d && d.personId === pid).sort((a, b) => Y.cmp(b.createdAt, a.createdAt));
+  const recById = id => Object.values(S.recCache || {}).map(x => x && x.data).find(d => d && d.id === id);
+  function viewRecordings(p) {
+    const recs = recsFor(p.Id);
+    const ST = { ceka: ['čeká na přepis v počítači', 'amber'], prepisuje: ['přepisuje se…', 'blue'], hotovo: ['přepsáno', 'green'], chyba: ['přepis se nepovedl', 'red'] };
+    return `<div class="sec-title" style="display:flex;align-items:center;margin-top:18px">Nahrávky hovorů ${recs.length || ''}
+        <button class="btn small chipbtn" style="margin-left:auto" data-act="addrec" data-id="${esc(p.Id)}">${ico('plus')}Přidat nahrávku</button></div>
+      ${recs.length ? recs.map(r => {
+        const d = parseLocal(r.createdAt), st = ST[r.status] || ST.ceka, open = UI.recOpen && UI.recOpen[r.id];
+        const slow = r.status === 'ceka' && d && (Date.now() - d) > 30 * 60e3;
+        return `<div class="doneitem"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <b style="font-size:14px">${d ? formatDay(d) + ' ' + hm(d) : ''}</b><span class="chip ${st[1]}">${st[0]}</span>
+            ${r.duration ? `<span class="small">${esc(r.duration)}</span>` : ''}</div>
+          ${slow ? '<div class="small" style="color:var(--amber);margin-top:3px">Čeká déle než 30 min – je počítač zapnutý a běží v něm Mini Úkoly?</div>' : ''}
+          ${r.status === 'chyba' ? `<div class="small" style="color:var(--red);margin-top:3px">${esc(r.error || '')}</div>` : ''}
+          ${r.status === 'hotovo' ? `<div class="chips" style="margin-top:6px">
+              <button class="btn small chipbtn" data-act="recopen" data-id="${esc(r.id)}">${ico(open ? 'chevD' : 'chevR')}Přepis</button>
+              <button class="btn small chipbtn" data-act="recclaude" data-id="${esc(r.id)}">${ico('spark')}Zpracovat Claudem</button>
+              <button class="iconbtn" data-act="reccopy" data-id="${esc(r.id)}" aria-label="Kopírovat">${ico('copy')}</button></div>
+            ${open ? `<div style="white-space:pre-wrap;font-size:13.5px;background:#F7F8FA;border-radius:9px;padding:10px;margin-top:8px;max-height:320px;overflow:auto">${esc(r.transcript || '')}</div>` : ''}` : ''}</div>`;
+      }).join('') : '<p class="muted">Nahrávku hovoru ze Samsungu přidáte tlačítkem výše nebo přes Sdílet → Mini Úkoly. Přepíše ji váš počítač.</p>'}`;
+  }
+
+  async function uploadRecording(pid, file) {
+    if (!hasToken()) { toast('Nejdřív se přihlaste (vpravo nahoře)'); return; }
+    const p = personById(pid);
+    const id = uid().replace(/-/g, '').slice(0, 16);
+    const ext = ((file.name || '').match(/\.[a-z0-9]{2,5}$/i) || ['.m4a'])[0].toLowerCase();
+    const audio = 'nahravka-' + id + ext, metaName = 'nahravka-' + id + '.json';
+    const last = p && p.Calls.length ? p.Calls[p.Calls.length - 1] : null, ls = last && parseLocal(last.Start);
+    toast('Nahrávám nahrávku na Disk…');
+    try {
+      await Drive.list();
+      await Drive.upload(audio, file, file.type || 'audio/mp4');
+      const meta = { id, personId: pid || '', personName: p ? p.Name : '', callStart: ls && (Date.now() - ls) < 6 * 3600e3 ? last.Start : '',
+        createdAt: Y.localStamp(file.lastModified ? new Date(file.lastModified) : new Date()), uploadedAt: Y.localStamp(), fileName: file.name || '', audio,
+        size: file.size, status: 'ceka', transcript: '' };
+      await Drive.write(metaName, meta);
+      S.recCache = Object.assign({}, S.recCache, { [metaName]: { mt: (S.files[metaName] || {}).mt, data: meta } });
+      save(); render(); toast('Nahrávka je na Disku – počítač ji přepíše');
+    } catch (e) { toast('Nahrávku se nepodařilo nahrát: ' + (e.message || e)); }
+  }
+
+  let recInput = null;
+  function pickRecording(pid) {
+    if (!recInput) {
+      recInput = document.createElement('input'); recInput.type = 'file'; recInput.accept = 'audio/*,.m4a,.amr,.3gp,.mp3,.wav,.ogg,.aac';
+      recInput.style.display = 'none'; document.body.appendChild(recInput);
+      recInput.addEventListener('change', () => { const f = recInput.files && recInput.files[0]; recInput.value = ''; if (f) uploadRecording(UI.recFor, f); });
+    }
+    UI.recFor = pid; recInput.click();
+  }
+
+  // Nahrávka sdílená z jiné aplikace (Sdílet → Mini Úkoly): vybrat, ke komu patří
+  function shareSheet(file) {
+    const sorted = S.people.slice().sort((a, b) => a.Name.localeCompare(b.Name, 'cs'));
+    sheet(`<h3>Ke komu nahrávka patří?</h3><div class="hint">${esc(file.name || 'nahrávka')} · ${Math.round(file.size / 1024)} kB – počítač ji přepíše.</div>
+      <div style="margin-top:12px">${sorted.map(p => `<button class="person" data-share-p="${esc(p.Id)}"><span class="avatar" style="background:${avColor(p.Name)[0]};color:${avColor(p.Name)[1]}">${esc(initials(p.Name))}</span><span class="name">${esc(p.Name)}</span></button>`).join('')}</div>
+      <label>Nebo nový člověk</label><input type="text" id="sh_new" placeholder="Jméno" autocomplete="off">
+      <div class="foot"><button class="btn ghost" data-sheet="cancel">Zrušit</button><button class="btn" data-sheet="ok">Uložit</button></div>`, bg => {
+      bg.addEventListener('click', e => {
+        const pb = e.target.closest('[data-share-p]'), a = e.target.closest('[data-sheet]');
+        if (a && a.dataset.sheet === 'cancel') return closeSheet();
+        let pid = pb ? pb.dataset.shareP : null;
+        if (!pid && a && a.dataset.sheet === 'ok') { const n = bg.querySelector('#sh_new').value.trim(); if (!n) return; pid = newPerson(n).Id; changed(300); }
+        if (!pid) return;
+        if (!hasToken()) { toast('Nejdřív se přihlaste – pak nahrávku sdílejte znovu'); login(); return; }
+        closeSheet(); UI.view = 'people'; UI.person = pid; render(); uploadRecording(pid, file);
+      });
+    });
   }
 
   // ---------- hovor ----------
@@ -739,10 +841,13 @@
     return { local, errs, total: vms.filter(v => v.ok).length };
   }
 
-  function magicSheet() {
+  // opts.text = předvyplněné zadání, opts.attach = přiložený text (např. přepis hovoru), který dostane jen Claude
+  function magicSheet(opts) {
+    opts = opts || {};
     let vms = [];
     sheet(`<h3 style="display:flex;align-items:center;gap:8px"><span class="badge-ico" style="background:var(--clay-l);color:var(--clay)">${ico('spark')}</span>Co mám udělat?</h3>
-      <textarea id="m_text" rows="3" placeholder="Napište nebo nadiktujte (mikrofon na klávesnici): úkol, událost, e-mail, bod pro člověka…" style="margin-top:10px"></textarea>
+      <textarea id="m_text" rows="3" placeholder="Napište nebo nadiktujte (mikrofon na klávesnici): úkol, událost, e-mail, bod pro člověka…" style="margin-top:10px">${esc(opts.text || '')}</textarea>
+      ${opts.attach ? '<div class="small" style="margin-top:6px">📎 Přiložen přepis hovoru</div>' : ''}
       <div id="m_out"></div>
       <div class="foot"><button class="btn ghost left" data-sheet="rules">Jen uložit jako úkol</button>
         <button class="btn ghost" data-sheet="cancel">Zrušit</button><button class="btn" data-sheet="ok" id="m_ok">Poslat Claudovi</button></div>`, bg => {
@@ -765,7 +870,7 @@
         if (!navigator.onLine) { out.innerHTML = '<p class="muted">Bez připojení Claude nefunguje – zkuste to později, nebo „Jen uložit jako úkol“.</p>'; return; }
         ok.disabled = true; ok.textContent = 'Claude přemýšlí…'; out.innerHTML = '';
         try {
-          const r = await MC.ask(claudeContext(), cmd);
+          const r = await MC.ask(claudeContext() + (opts.attach ? '\n\n' + opts.attach : ''), cmd);
           vms = r.actions.map(actionVm).filter(Boolean);
           const n = vms.filter(v => v.ok).length;
           out.innerHTML = (r.reads && r.reads.length ? `<div class="small" style="margin:10px 2px 0">V AILO dohledáno: ${esc([...new Set(r.reads)].join(', '))}</div>` : '') +
@@ -882,6 +987,17 @@
       case 'view': UI.view = a.dataset.v; UI.person = null; history.replaceState(null, '', location.pathname + location.search); render(); window.scrollTo(0, 0); break;
       case 'quick': quickSheet(); break;
       case 'settings': settingsSheet(); break;
+      case 'addrec': pickRecording(id); break;
+      case 'recopen': UI.recOpen = UI.recOpen || {}; UI.recOpen[id] = !UI.recOpen[id]; render(); break;
+      case 'reccopy': { const r = recById(id); if (r) navigator.clipboard.writeText(r.transcript || '').then(() => toast('Přepis je ve schránce'), () => toast('Kopírování se nepovedlo')); break; }
+      case 'recclaude': {
+        const r = recById(id); if (!r) break;
+        if (!(MC && MC.getKey())) { toast('Nejdřív vložte klíč Claude v nastavení ⚙'); break; }
+        const d = parseLocal(r.callStart || r.createdAt), when = d ? DAYS[d.getDay()] + ' ' + dm(d) + ' ' + hm(d) : '';
+        magicSheet({ text: `Zpracuj přepis hovoru s ${r.personName || 'protistranou'} (${when}): krátké shrnutí a návrhy – úkoly, body na příště, případně výkaz do AILO za dobu hovoru a koncept e-mailu se shrnutím.`,
+          attach: `Přiložený přepis hovoru s ${r.personName || '?'} (${when}${r.duration ? ', délka ' + r.duration : ''}). Přepis je automatický, jména a čísla mohou být zkomolená:\n${r.transcript || ''}` });
+        break;
+      }
       case 'filter': UI.filter = a.dataset.f; render(); break;
       case 'toggle': { const t = taskById(id); if (t) { t.Done = !t.Done; changed(); } break; }
       case 'edit': { const t = taskById(id); if (t) taskSheet({ task: t }); break; }
@@ -966,6 +1082,16 @@
   if ('serviceWorker' in navigator && !DEMO && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { });
   render();
   if (location.hash === '#zapis') { history.replaceState(null, '', location.pathname + location.search); setTimeout(quickSheet, 100); }   // zástupce „Rychlý zápis“ z ikony
+  // nahrávka sdílená z jiné aplikace (service worker ji uložil do mezipaměti)
+  if (new URLSearchParams(location.search).has('share') && 'caches' in window) {
+    history.replaceState(null, '', location.pathname + (DEMO ? '?demo' : ''));
+    caches.open('miniukoly-share').then(async c => {
+      const r = await c.match('shared-audio'); if (!r) return;
+      const blob = await r.blob(), name = decodeURIComponent(r.headers.get('X-Name') || 'nahravka.m4a');
+      await c.delete('shared-audio');
+      setTimeout(() => shareSheet(new File([blob], name, { type: blob.type || 'audio/mp4' })), 200);
+    }).catch(() => { });
+  }
   initAuth();
   if (hasToken()) sync(); else if (S.everLoggedIn) setStatus('login');
   window.__mu = { S, UI, sync, render, parseQuick, buildDraftRaw, actionVm, claudeContext };   // ladění
